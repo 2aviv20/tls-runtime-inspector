@@ -80,7 +80,7 @@ static __always_inline int handle_entry(
         &state,
         BPF_ANY
     );
-
+    
     return 0;
 }
 

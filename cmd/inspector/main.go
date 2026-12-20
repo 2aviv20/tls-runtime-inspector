@@ -19,11 +19,53 @@ import (
 type Event struct {
 	PID            uint32
 	TID            uint32
+	NSPID          uint32
+	NSTID          uint32
 	Operation      uint32
 	RequestedBytes int32
 	Result         int32
 	Padding        uint32
 	DurationNS     uint64
+}
+
+type NamespaceConfig struct {
+	Dev uint64
+	Ino uint64
+}
+
+type OperationStats struct {
+	Calls              uint64
+	PositiveResults    uint64
+	NonPositiveResults uint64
+
+	RequestedBytes   uint64
+	TransferredBytes uint64
+
+	TotalDurationNS uint64
+	MinDurationNS   uint64
+	MaxDurationNS   uint64
+}
+
+type Statistics struct {
+	Read  OperationStats
+	Write OperationStats
+}
+
+func getNamespaceConfig(pid int) (NamespaceConfig, error) {
+	path := fmt.Sprintf("/proc/%d/ns/pid", pid)
+
+	var stat syscall.Stat_t
+
+	if err := syscall.Stat(path, &stat); err != nil {
+		return NamespaceConfig{}, fmt.Errorf(
+			"stat namespace: %w", err,
+		)
+	}
+
+	return NamespaceConfig{
+		Dev: uint64(stat.Dev),
+		Ino: uint64(stat.Ino),
+	}, nil
 }
 
 func operationName(op uint32) string {
@@ -35,6 +77,103 @@ func operationName(op uint32) string {
 	default:
 		return "UNKNOWN"
 	}
+}
+
+func (s *Statistics) Update(event Event) {
+	switch event.Operation {
+	case 1:
+		s.Read.Update(event)
+
+	case 2:
+		s.Write.Update(event)
+	}
+}
+
+func (s *OperationStats) Update(event Event) {
+	s.Calls++
+
+	if event.RequestedBytes > 0 {
+		s.RequestedBytes += uint64(event.RequestedBytes)
+	}
+
+	if event.Result > 0 {
+		s.PositiveResults++
+		s.TransferredBytes += uint64(event.Result)
+	} else {
+		s.NonPositiveResults++
+	}
+
+	s.TotalDurationNS += event.DurationNS
+
+	if s.Calls == 1 ||
+		event.DurationNS < s.MinDurationNS {
+
+		s.MinDurationNS = event.DurationNS
+	}
+
+	if event.DurationNS > s.MaxDurationNS {
+		s.MaxDurationNS = event.DurationNS
+	}
+}
+
+func (s OperationStats) AverageDurationNS() float64 {
+	if s.Calls == 0 {
+		return 0
+	}
+
+	return float64(s.TotalDurationNS) /
+		float64(s.Calls)
+}
+
+func (s OperationStats) Print(name string) {
+	fmt.Printf("\n--- %s ---\n", name)
+
+	fmt.Printf("Calls: %d\n", s.Calls)
+
+	fmt.Printf("Positive results: %d\n",
+		s.PositiveResults)
+
+	fmt.Printf("Nonpositive results: %d\n",
+		s.NonPositiveResults)
+
+	fmt.Printf("Requested bytes: %d\n",
+		s.RequestedBytes)
+
+	fmt.Printf("Transferred bytes: %d\n",
+		s.TransferredBytes)
+
+	if s.Calls == 0 {
+		fmt.Println("No latency samples")
+		return
+	}
+
+	fmt.Printf("Total duration: %d ns\n",
+		s.TotalDurationNS)
+
+	fmt.Printf("Min duration: %d ns\n",
+		s.MinDurationNS)
+
+	fmt.Printf("Max duration: %d ns\n",
+		s.MaxDurationNS)
+
+	fmt.Printf("Average duration: %.2f ns\n",
+		s.AverageDurationNS())
+}
+
+func (s Statistics) Print() {
+	fmt.Println("\n========== TLS Statistics ==========")
+
+	fmt.Printf("Total calls: %d\n",
+		s.Read.Calls+s.Write.Calls)
+
+	fmt.Printf("Total transferred bytes: %d\n",
+		s.Read.TransferredBytes+
+			s.Write.TransferredBytes)
+
+	s.Read.Print("SSL_READ")
+	s.Write.Print("SSL_WRITE")
+
+	fmt.Println("====================================")
 }
 
 func run() error {
@@ -110,6 +249,34 @@ func run() error {
 		PID: *targetPID,
 	}
 
+	configMap := collection.Maps["config"]
+
+	if configMap == nil {
+		return fmt.Errorf("config map not found")
+	}
+
+	nsConfig, err := getNamespaceConfig(*targetPID)
+
+	if err != nil {
+		return err
+	}
+
+	var configKey uint32 = 0
+
+	if err := configMap.Update(
+		&configKey,
+		&nsConfig,
+		ebpf.UpdateAny,
+	); err != nil {
+		return fmt.Errorf("update namespace config: %w", err)
+	}
+
+	fmt.Printf(
+		"Namespace configuration: Device=%d Inode=%d\n",
+		nsConfig.Dev,
+		nsConfig.Ino,
+	)
+
 	readRetLink, err := ex.Uretprobe(
 		"SSL_read",
 		readReturn,
@@ -180,6 +347,12 @@ func run() error {
 
 	fmt.Println("All four probes attached.")
 
+	var stats Statistics
+
+	defer func() {
+		stats.Print()
+	}()
+
 	for {
 		record, err := reader.Read()
 
@@ -210,10 +383,15 @@ func run() error {
 			return err
 		}
 
+		stats.Update(event)
+
 		fmt.Printf(
-			"PID=%d TID=%d OP=%s Requested=%d Result=%d Duration=%dns\n",
+			"PID=%d TID=%d NS_PID=%d NS_TID=%d "+
+				"OP=%s Requested=%d Result=%d Duration=%dns\n",
 			event.PID,
 			event.TID,
+			event.NSPID,
+			event.NSTID,
 			operationName(event.Operation),
 			event.RequestedBytes,
 			event.Result,
