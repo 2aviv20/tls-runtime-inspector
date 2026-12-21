@@ -3,24 +3,24 @@
 ## Instrumenting OpenSSL at the User–Kernel Boundary
 
 **Research prototype · Linux x86-64 · C · Go · OpenSSL 3.x**  
-**Research checkpoint:** 21 December 2026  
+**Date:** 21 December 2026  
 **Repository:** [tls-runtime-inspector](https://github.com/2aviv20/tls-runtime-inspector)
 
 ## 1. Abstract
 
 This research investigates how Linux eBPF can observe application-level TLS operation metadata at the OpenSSL API boundary without modifying the monitored application at observation time. The prototype combines uprobes and uretprobes, per-thread entry/return correlation, a bounded kernel hash map, a BPF ring buffer, and a Go user-space controller. It records requested byte counts, signed return values, elapsed time and process/thread identities. It does not read application buffers or collect plaintext, credentials or cryptographic keys.
 
-The investigation also identified a process-identity discrepancy under WSL2. Experiments demonstrated that kernel-facing and namespace-relative process IDs differed for the same task; the solution dynamically resolves the selected target's PID namespace and exports both representations. Validation includes seven passing unit tests, 13 compile-time ABI assertions, 20 consecutive successful single-thread integration runs and a four-worker TLS experiment in which all 21 observed API calls matched independent application logs. A baseline-versus-instrumented performance benchmark and explicit event-loss accounting remain pending.
+The investigation also identified a process-identity discrepancy under WSL2. Experiments demonstrated that kernel-facing and namespace-relative process IDs differed for the same task; the solution dynamically resolves the selected target's PID namespace and exports both representations. Validation includes seven passing unit tests, 13 compile-time ABI assertions, 20 consecutive successful single-thread integration runs and a four-worker TLS experiment in which all 21 logged API calls matched the captured events. Instrumentation overhead and event loss were not measured.
 
 ## 2. Research motivation and scope
 
 Network-level observation and application-level TLS observation measure different things. An encrypted packet capture can reveal transport metadata, timing and ciphertext lengths, but those values do not directly establish the byte counts requested and returned by OpenSSL. TLS framing, internal buffering, retries and transport behavior separate the application API from the wire.
 
-Instrumenting public TLS library functions offers a useful alternative boundary for runtime observability. It can help characterize how a selected process uses its TLS library without requiring application-specific instrumentation. The prototype is deliberately scoped to an owned local fixture, a dynamically linked OpenSSL 3.x library, explicit PID attachment and the legacy `SSL_read` and `SSL_write` APIs. It is not a generic traffic monitor or production interception system.
+Instrumenting public TLS library functions offers a useful alternative boundary for runtime observability. It can help characterize how a selected process uses its TLS library without requiring application-specific instrumentation. The prototype is deliberately scoped to a local test fixture, a dynamically linked OpenSSL 3.x library, explicit PID attachment and the legacy `SSL_read` and `SSL_write` APIs. It is not a generic traffic monitor or production interception system.
 
 ## 3. Instrumentation strategy
 
-The entry probe observes arguments and records a monotonic start time. The return probe observes the result and computes the elapsed interval. The two events are correlated in kernel space so only a completed operation record is sent to user space.
+The entry probe observes arguments and records a monotonic start time. The return probe observes the result and computes the elapsed interval. The two events are correlated in kernel space so user space receives a single record per captured call.
 
 On x86-64, Linux uprobes conventionally use a breakpoint mechanism with kernel-managed execution of the displaced instruction where needed. A uretprobe arranges return interception using a return trampoline and original return-address tracking. This makes return observation possible without instrumenting every `RET` in a function. The exact mechanics depend on the kernel and architecture. Compared with a ptrace-based per-hit user-space debugger, this design keeps the immediate observation logic in the BPF hook path. It still incurs trap and instrumentation overhead.
 
@@ -51,7 +51,7 @@ The public legacy read signature is:
 int SSL_read(SSL *ssl, void *buf, int num);
 ```
 
-Under System V AMD64, the arguments arrive in RDI, RSI and EDX respectively; the signed integer result is returned in EAX. The write API has analogous register semantics. Selected instructions from the observed read wrapper illustrate the implementation boundary:
+Under System V AMD64, the arguments arrive in RDI, RSI and EDX respectively; the signed integer result is returned in EAX. `SSL_write` takes a `const void *` buffer and otherwise has the same register semantics. Selected instructions from the observed read wrapper illustrate the implementation boundary:
 
 ```asm
 test   edx, edx
@@ -73,7 +73,7 @@ A positive legacy return contributes to successful API byte totals. A nonpositiv
 
 ```mermaid
 flowchart TD
-    A[Owned TLS client / OpenSSL] --> B[Entry uprobe]
+    A[Target process / OpenSSL] --> B[Entry uprobe]
     A --> C[Return uretprobe]
     B --> D[Inflight hash map: task + operation]
     D --> C
@@ -83,7 +83,7 @@ flowchart TD
     F --> G[Read/write statistics and CLI]
 ```
 
-The C instrumentation is loaded by a Go controller using `github.com/cilium/ebpf`. Four probes cover entry and return for each selected API. The controller attaches return probes first, then entry probes, and announces readiness before the fixture begins its workload. An explicit target PID is mandatory, and the library path can be overridden.
+The C instrumentation is loaded by a Go controller using `github.com/cilium/ebpf`. Four probes cover entry and return for each selected API. The controller attaches return probes first, then entry probes, and reports when all four are attached. The test fixture waits for that message before starting its workload. An explicit target PID is mandatory, and the library path can be overridden.
 
 The BPF verifier checks the program against permitted memory-access, control-flow and helper/resource rules. A successful load is not proof of correct application-level metrics. Independent fixture comparisons are used to validate those semantics.
 
@@ -110,7 +110,9 @@ struct call_state {
 
 *Figure 1. Conceptual diagram of entry/return correlation. Explicit padding fields are omitted. The return handler deletes the inflight state whether or not the event was emitted.*
 
-Entry records `PT_REGS_PARM3(ctx)` and `bpf_ktime_get_ns()`. Return records its timestamp before event construction, looks up the saved state, extracts the signed result through `PT_REGS_RC(ctx)`, submits the event if ring reservation succeeds, and deletes the correlation entry even if transport fails. Same-operation recursion within one task is not supported: an inner call could overwrite the outer state.
+Entry records `PT_REGS_PARM3(ctx)` and `bpf_ktime_get_ns()`. Return records its timestamp before event construction, looks up the saved state, extracts the signed result through `PT_REGS_RC(ctx)`, submits the event if ring reservation succeeds, and deletes the correlation entry even if transport fails. Same-operation recursion within one task is not supported: an inner call overwrites the outer state, and its return deletes it, so the outer call produces no event.
+
+Not every completed call produces an event. A call is missed if it was already in progress when the probes were attached, if inserting its state into the map fails, or if the ring buffer has no space at return. None of these cases is counted.
 
 The event stream uses a 256 KiB BPF ring buffer. Producers reserve and submit records; the Go reader consumes the memory-mapped stream and decodes the fixed-width fields in little-endian order. No application buffer pointers are exported.
 
@@ -146,22 +148,13 @@ Both values described the same task in different namespace views. The implementa
 
 *Figure 3. Conceptual diagram of namespace translation, using IDs from a recorded run. The map labeled `namespace_config` is named `config` in the source; `namespace_config` is its value type. Only the return handlers call the namespace helper.*
 
-```mermaid
-flowchart LR
- A[Selected target PID] --> B[stat PID namespace]
- B --> C[Device + inode config map]
- C --> D[Namespace-aware BPF helper]
- E[Kernel task identity] --> D
- D --> F[Kernel IDs + namespace IDs]
-```
-
-The temporary debug printing and hardcoded namespace values were removed before the final recorded integration runs. Namespace helper failures currently produce zero-valued namespace fields rather than a dedicated failure metric. The translation is validated for the observed WSL2 configuration, not every possible namespace topology.
+The temporary debug printing and hardcoded namespace values were removed before the final recorded integration runs. If the namespace helper fails, the namespace fields are zero; failures are not counted separately. The translation is validated for the observed WSL2 configuration, not every possible namespace topology.
 
 ## 8. Experimental validation
 
 ### Environment and fixture
 
-Ubuntu 22.04.5 under WSL2, kernel `5.15.167.4-microsoft-standard-WSL2`, x86-64, Clang/LLVM 14, OpenSSL 3.0.2. The local TLS server listened on `127.0.0.1:8443` with an explicitly trusted self-signed test certificate. The client performed a 35-byte synthetic HTTP/1.0 request and read the response using the legacy OpenSSL APIs. The negotiated session used TLS 1.3. The test client independently printed API arguments and return values.
+Ubuntu 22.04.5 under WSL2, kernel `5.15.167.4-microsoft-standard-WSL2`, x86-64, Clang/LLVM 14, OpenSSL 3.0.2. The local TLS server listened on `127.0.0.1:8443` with an explicitly trusted self-signed test certificate. The client performed a 35-byte synthetic HTTP/1.0 request and read the response using the legacy OpenSSL APIs. The negotiated session used TLS 1.3. The client logged its own API arguments and return values, which serve as the reference for comparison.
 
 ### Single-threaded validation
 
@@ -176,7 +169,7 @@ The integration runner compiles the components, starts the server, gates the cli
 
 All four calls matched. Successful read bytes were 5,188 and successful write bytes 35, totaling 5,223. The client interpreted the final zero read as clean shutdown. The inspector correctly counted it as a nonpositive call without adding successful bytes.
 
-Seven unit tests passed, including synthetic negative-result aggregation. Thirteen C ABI assertions compiled successfully. Twenty consecutive executions of the single-thread integration runner reported PASS. Go statement coverage was 14.1%, as most kernel-facing controller logic is outside the isolated unit tests. The results establish repeatability of this specific fixture, not exhaustive reliability or measured losslessness under stress.
+Seven unit tests passed, including synthetic negative-result aggregation. Thirteen C ABI assertions compiled successfully. Twenty consecutive executions of the single-thread integration runner reported PASS. Go statement coverage is 13.1%, because the unit tests do not exercise the code that interacts with the kernel. The results establish repeatability of this specific fixture, not exhaustive reliability or measured losslessness under stress.
 
 ### Runtime demonstration and PID filtering
 
@@ -200,11 +193,31 @@ A four-worker fixture shares a configured `SSL_CTX` but uses independent `SSL` o
 | 3 | 29002 | 4,096 | 3 | 1 | 5,188 |
 | **Total** | — | — | **17** | **4** | **20,752** |
 
-All 21 events matched the application logs, including namespace TIDs, operation, requested bytes and results. Combined successful bytes were 20,892 (20,752 read and 140 written). No changes to the instrumentation were required for this fixture. The emitted events were grouped by worker, and the server may service connections serially. This demonstrates correct observed multi-thread identification and correlation, but does not establish overlapping function intervals or stress-test correctness. This multi-thread comparison was manual; it is not part of the 20 automated runs. The integration runner was subsequently extended with a multi-thread mode that performs the same per-thread comparison, and ten consecutive runs passed.
+All 21 events matched the application logs, including namespace TIDs, operation, requested bytes and results. Combined successful bytes were 20,892 (20,752 read and 140 written). The instrumentation needed no changes for this fixture.
+
+The emitted events were grouped by worker, and the server may service connections serially. The run therefore demonstrates correct thread identification and correlation, but not overlapping function intervals or behavior under stress.
+
+This comparison was manual. The integration runner was later extended with a multi-thread mode that performs the same per-thread comparison, and ten consecutive runs passed.
 
 ![Terminal screenshot of the four-worker client log beside the inspector output](../assets/multi-thread-demo.png)
 
 *Figure 5. Experimental screenshot from a later run of the same fixture, so the IDs differ from the table above. All 21 operations (17 reads and four writes) match by namespace TID, operation, requested size and result. All four workers belong to namespace process 40991.*
+
+### Resource cleanup checks
+
+One Go type owns the BPF collection, ring buffer reader and probe links. At shutdown, closing the reader unblocks the event loop. The same cleanup path then runs as after a failed initialization: links are closed in reverse order of attachment, then the reader (a no-op if already closed), then the collection.
+
+This was checked with a temporary test, run under the Go race detector, that compared open file descriptors and goroutines before and after each scenario:
+
+| Scenario | Point of failure or shutdown |
+|---|---|
+| Initialization failure | Library cannot be opened |
+| Initialization failure | Target's PID namespace cannot be read |
+| Initialization failure | Second probe fails to attach, after the first has attached |
+| Shutdown | Cancelled while waiting for events |
+| Shutdown | Cancelled before the event loop starts |
+
+Each scenario was repeated five times. No leaked file descriptors or goroutines were observed, and the race detector reported nothing. The test is not part of the permanent suite, and these scenarios are not an exhaustive leak verification.
 
 ## 9. Performance observations and limitations
 
@@ -217,15 +230,26 @@ First reads were consistently longer than subsequent reads in the four-worker ru
 | 2 | 229.236 | 4.402–5.252 |
 | 3 | 122.494 | 4.026–5.356 |
 
-Server response latency and OpenSSL internal buffering are plausible explanations, but they were not independently isolated. These durations include instrumented execution and may include scheduling or blocking time. They are **not measurements of instrumentation overhead**. A controlled baseline-versus-instrumented experiment is still required; throughput, CPU cost and loss rate have not yet been measured.
+Server response latency and OpenSSL internal buffering are plausible explanations, but they were not isolated.
 
-The prototype also has known reliability boundaries: same-operation nesting, stale state after abnormal exits, unchecked map-update failure, uncounted ring reservation failures and possible unread records at shutdown. It uses a manually selected library path rather than discovering the target's mapped library. Negative returns have been tested synthetically in aggregation, but a controlled actual negative TLS return has not yet been recorded. Formal resource-leak verification remains pending. No lossless, production-ready or cross-platform claim is made.
+These durations are **not measurements of instrumentation overhead**. Each is the interval between timestamps taken in the entry and return handlers, so it includes part of the probe cost as well as any scheduling or blocking time. Measuring overhead requires comparing equivalent workloads with and without the probes, which was not done. Throughput, CPU cost and event loss were not measured either.
+
+Other known limitations:
+
+- Calls that never return leave stale state in the inflight map, which holds at most 1,024 entries.
+- Failed map updates and failed ring buffer reservations are not counted.
+- Events still queued at shutdown may be discarded.
+- The library path is supplied by the user or defaults to the Ubuntu location; the tool does not verify that the target maps that library.
+- Negative return values were tested only with synthetic events in the statistics code, not with a controlled OpenSSL failure.
+- Results apply to the tested x86-64 WSL2 environment and to dynamically linked OpenSSL 3.0.2. Other kernels, architectures and TLS libraries were not tested.
 
 ## 10. Conclusion
 
-The research demonstrates a working metadata-only TLS runtime inspector built from native ABI analysis and Linux BPF primitives. The most significant findings are the differences between legacy and extended OpenSSL APIs, the need for task-aware call correlation, and the experimentally resolved WSL2 PID namespace discrepancy. The local experiments support the correctness of the observed argument/result records and aggregation in the exercised scenarios.
+Entry and return probes on two public OpenSSL functions were sufficient to recover the requested size, signed result and duration of TLS calls without reading application data. Analysis of the native ABI determined which functions could be decoded this way: the legacy and extended APIs return their byte counts differently, so a single decoder cannot serve both.
 
-The remaining work is intentionally focused: one controlled runtime error experiment, explicit loss counters, a reproducible overhead benchmark and a resource-cleanup check. These results will be added to this write-up only when measured.
+Keying in-flight state by task and operation correctly attributed calls to threads in the four-worker experiment. Under WSL2, the kernel's process IDs differed from those visible to the user, and resolving the target's PID namespace at startup reconciled them. In the recorded runs, the captured operations matched the logs written independently by the test clients.
+
+The prototype validates metadata-only OpenSSL instrumentation in the tested environment. Further evaluation would include controlled runtime error scenarios, explicit event-loss accounting, and baseline-versus-instrumented performance measurements.
 
 ### Technical references
 

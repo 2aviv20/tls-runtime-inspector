@@ -3,62 +3,43 @@
 # TLS Runtime Inspector
 
 TLS Runtime Inspector is a Linux eBPF research prototype that instruments
-OpenSSL's `SSL_read` and `SSL_write` in a running process. It attaches uprobes and
-uretprobes to `libssl`, pairs each function entry with its return in kernel space,
-and streams one event per completed call to a Go controller.
+OpenSSL's `SSL_read` and `SSL_write` in a running process. Uprobes and uretprobes on
+`libssl` pair each call's entry with its return in kernel space, and a Go controller
+consumes the resulting events.
 
-Each event records the requested byte count, the signed return value, the call
-duration, and the process and thread IDs. The BPF programs never dereference the
-application's buffer pointers, so no plaintext or key material is collected.
-
-Process identity is reported twice: as the kernel sees it, and as it appears inside
-the target's PID namespace. The two differ under WSL2 and in containers, where the
-raw kernel PID does not match the one the user passed to the tool.
+Each event records the requested byte count, signed return value, call duration, and
+process and thread IDs. IDs are reported both as the kernel sees them and as they
+appear in the target's PID namespace; under WSL2 the two differ. Application buffers
+are never read, so no plaintext or key material is collected.
 
 **Research write-up: [TLS Runtime Inspection Using eBPF](research/tls-runtime-inspection.md)**
-
-The write-up covers:
-
-- ELF symbols, function offsets, and analysis of the OpenSSL binary
-- x86-64 calling conventions, and how uprobes and uretprobes work
-- Entry/return correlation with BPF maps, and event transport over a ring buffer
-- The PID namespace investigation
-- Binary compatibility between the C and Go event layouts
-- Experimental validation and known limitations
+covers the OpenSSL binary analysis, x86-64 calling conventions, probe mechanics,
+entry/return correlation, the PID namespace investigation, the C/Go event ABI, and
+experimental validation.
 
 ## Research Inspiration
 
-The project was inspired by Odigos' work on eBPF-based runtime instrumentation and
-TLS observability:
+The project was inspired by Odigos' work on eBPF instrumentation and TLS observability:
+[The Future of Go Observability](https://odigos.io/blog/the-future-of-go-observability),
+which describes observing TLS traffic in Go applications with uprobes;
+[eBPF based instrumentation](https://odigos.io/blog/ebpf-instrumentation); and
+[Odigos DeepBPF](https://odigos.io/technology).
 
-- [Odigos Go Enterprise: The Future of Go Observability](https://odigos.io/blog/the-future-of-go-observability)
-  describes using uprobes to observe TLS traffic in Go applications.
-- [eBPF based instrumentation](https://odigos.io/blog/ebpf-instrumentation)
-  introduces uprobes, ring buffers, and hash maps as instrumentation primitives.
-- [Odigos DeepBPF](https://odigos.io/technology)
-  presents capturing function arguments and return values from outside the process.
-
-This is an independent investigation of a different target: OpenSSL, instrumented at
-the native library level. It does not reproduce or describe Odigos' internal
-implementation.
+This is an independent investigation of OpenSSL at the native library level, not a
+reproduction of Odigos' implementation.
 
 ## Technical Highlights
 
-- **Kernel-side instrumentation in C.** Four BPF programs cover the entry and return
-  of both functions.
-- **Go controller.** It loads, configures, and attaches the programs using
-  `cilium/ebpf`, then decodes and aggregates events.
-- **Per-thread correlation.** In-flight calls are keyed by `pid_tgid` and operation,
-  so threads, and reads and writes within a thread, do not overwrite each other.
-- **PID-scoped attachment.** Probes are attached for one target process only.
-- **Namespace-aware identity.** The target's PID namespace is resolved at startup and
-  used to translate both PID and TID.
-- **Signed results.** Zero and negative return values count as calls but never
+- **Per-thread correlation:** in-flight calls are keyed by `pid_tgid` and operation, so
+  neither threads nor reads and writes within a thread overwrite each other.
+- **Namespace-aware identity:** the target's PID namespace is resolved at startup and
+  used in the BPF program to translate both PID and TID.
+- **Signed results:** zero and negative return values count as calls but never
   contribute to byte totals.
-- **Explicit event ABI.** The 40-byte layout is enforced by compile-time assertions
-  in C and by unit tests in Go.
-- **Explicit resource ownership.** One type owns the collection, links, and reader,
-  and releases them on both failed initialization and shutdown.
+- **Explicit event ABI:** compile-time assertions in C and unit tests in Go check the
+  40-byte layout independently.
+- **Single resource owner:** one Go type holds the BPF collection, probe links, and ring
+  buffer reader, and releases them after a failed startup as well as at shutdown.
 
 ## Architecture
 
@@ -85,44 +66,34 @@ flowchart TB
     events --> go
 ```
 
-At startup, the Inspector loads `bpf/tls.bpf.o`, reads the device and inode of
-`/proc/<pid>/ns/pid`, and stores them in the `config` map. It then attaches the
-return probes, followed by the entry probes, to the target process.
+At startup, the Go Inspector loads `bpf/tls.bpf.o`, writes the device and inode of the
+target's PID namespace to the `config` map, and attaches the return probes followed by
+the entry probes. Attachment is limited to the target PID.
 
-At runtime, the entry probe saves the requested size and a start timestamp. The
-return probe looks up that state, computes the duration, translates the process and
-thread IDs, submits an event, and deletes the state. In user space, the Inspector
-reads events from the ring buffer, prints them, and reports per-operation statistics
-on Ctrl+C.
+In the kernel, the entry probe saves the requested size and start time. The return probe
+looks up that state, computes the duration, translates the IDs, and submits an event if
+the ring buffer has space. It then deletes the state either way. The Inspector decodes
+and prints the events, and reports per-operation statistics on Ctrl+C.
 
 ## Runtime Demo
 
 ![Terminal screenshot: the Inspector attached to PID 40915 while a second client, PID 40917, runs unmonitored](assets/runtime-demo.png)
 
-Two identical clients connect to the same local server. The Inspector is attached to
-PID 40915 only.
+Two identical clients connect to the same local server, with the Inspector attached only
+to PID 40915. It reports that client's four operations, matching the client's own log:
+5188 bytes read and 35 written, 5223 in total. The events carry kernel PID 44215 and
+namespace PID 40915. None refers to the unmonitored client, PID 40917.
 
-- It reports four operations, one write and three reads, whose sizes and results
-  match the monitored client's own log.
-- It counts 5188 bytes read and 35 bytes written, 5223 in total. The final read
-  returned 0 and adds no bytes.
-- Every event carries kernel PID 44215 and namespace PID 40915, the PID given on the
-  command line.
-- No event refers to the unmonitored client, PID 40917.
-
-This is one recorded run. It does not establish process isolation in general, or that
-events are never lost.
+This is a single recorded run, not proof of process isolation in general or of lossless
+capture.
 
 ## Multi-threaded Validation
 
-The multi-threaded client runs four workers in one process, reading with buffers of
-1024, 2048, 3072, and 4096 bytes. The different sizes make any mix-up between threads
-visible. In the recorded run, all 21 operations (17 reads and 4 writes) match the
-client's log, including the namespace TID of each worker.
-
-The run shows correct per-thread correlation. It does not show that TLS calls in
-different threads overlapped in time. See the
-[screenshot](assets/multi-thread-demo.png) and the
+Four workers in one process read with different buffer sizes (1024, 2048, 3072, and 4096
+bytes), so any mix-up between threads would be visible. In the
+[recorded run](assets/multi-thread-demo.png), all 21 operations (17 reads and 4 writes)
+match the client's log by namespace TID. The run does not show that calls in different
+threads overlapped; see the
 [analysis](research/tls-runtime-inspection.md#multi-threaded-validation).
 
 ## Build and Run
@@ -206,9 +177,9 @@ make integration
 | Single-threaded integration test | 4 operations compared with the client's log |
 | Multi-threaded integration test | 21 operations across 4 threads, compared per thread |
 
-The integration tests compare captured events with logs written independently by the
-client: operation, requested size, return value, and namespace TID. The number of
-operations depends on the server's response; the figures above are from recorded runs.
+Both integration tests compare the operation, requested size, return value, and namespace
+TID of each event with the log written by the client itself. Operation counts depend on
+the server's response; those above are from recorded runs.
 
 ## Repository Structure
 
@@ -279,7 +250,7 @@ gcc -O0 -g experiments/07-thread-demo/thread_demo.c \
   early-data variants.
 - Does not capture application payloads, by design.
 - Does not support recursive calls to the same operation within one thread.
-- Does not count events lost when the ring buffer is full.
+- Does not count lost events, for example when the ring buffer is full.
 - May discard events still queued at shutdown.
 - Instrumentation overhead has not been benchmarked. Reported durations include the
   cost of the probes.
