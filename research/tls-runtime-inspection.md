@@ -106,6 +106,10 @@ struct call_state {
 
 `bpf_get_current_pid_tgid()` packs TGID into the high 32 bits and task ID into the low 32 bits. Threads in the same process share TGID but have distinct task IDs. A process-only key could allow one worker to overwrite another's inflight state. The operation field additionally separates read and write state within a task. The bounded hash map holds at most 1,024 entries.
 
+![Diagram of entry/return correlation from the target thread, through the probes and inflight map, to the Go Inspector](../assets/correlation.png)
+
+*Figure 1. Conceptual diagram of entry/return correlation. Explicit padding fields are omitted. The return handler deletes the inflight state whether or not the event was emitted.*
+
 Entry records `PT_REGS_PARM3(ctx)` and `bpf_ktime_get_ns()`. Return records its timestamp before event construction, looks up the saved state, extracts the signed result through `PT_REGS_RC(ctx)`, submits the event if ring reservation succeeds, and deletes the correlation entry even if transport fails. Same-operation recursion within one task is not supported: an inner call could overwrite the outer state.
 
 The event stream uses a 256 KiB BPF ring buffer. Producers reserve and submit records; the Go reader consumes the memory-mapped stream and decodes the fixed-width fields in little-endian order. No application buffer pointers are exported.
@@ -126,6 +130,10 @@ The total is 40 bytes. C compile-time assertions and Go unit tests enforce sizes
 
 An early successful TLS capture was attached to PID 22030 but reported PID/TID 24679. The operation metadata still matched the expected client activity. Rather than assuming attachment failure, the investigation compared namespace information through `/proc` and instrumented both identity helpers.
 
+![Terminal screenshot of /proc status fields showing three PIDs for one client process](../assets/namespace-investigation.png)
+
+*Figure 2. Experimental screenshot from a separate run. `/proc/<pid>/status`, read from an outer PID namespace, lists the same client process as 24694, 22233 and 22042 in three nested namespaces. `NStgid` and `NSpid` are ordered from the outermost visible namespace to the innermost.*
+
 The selected namespace was observed with device 4 and inode 4026532257. A temporary debug probe produced this representative result:
 
 ```text
@@ -133,6 +141,10 @@ Kernel PID=26271 Namespace PID=23478
 ```
 
 Both values described the same task in different namespace views. The implementation resolves the target's namespace dynamically using `stat` on `/proc/<pid>/ns/pid`, stores the device and inode in a one-element BPF array map, and invokes `bpf_get_ns_current_pid_tgid()` on return. Both identity representations are included in the event.
+
+![Diagram of PID namespace translation from the command line to the emitted event](../assets/namespace.png)
+
+*Figure 3. Conceptual diagram of namespace translation, using IDs from a recorded run. The map labeled `namespace_config` is named `config` in the source; `namespace_config` is its value type. Only the return handlers call the namespace helper.*
 
 ```mermaid
 flowchart LR
@@ -166,6 +178,16 @@ All four calls matched. Successful read bytes were 5,188 and successful write by
 
 Seven unit tests passed, including synthetic negative-result aggregation. Thirteen C ABI assertions compiled successfully. Twenty consecutive executions of the single-thread integration runner reported PASS. Go statement coverage was 14.1%, as most kernel-facing controller logic is outside the isolated unit tests. The results establish repeatability of this specific fixture, not exhaustive reliability or measured losslessness under stress.
 
+### Runtime demonstration and PID filtering
+
+A manual run used two instances of the same client, with the inspector attached to only one of them.
+
+![Terminal screenshot of a monitored client, an unmonitored client, the TLS server and the inspector output](../assets/runtime-demo.png)
+
+*Figure 4. Experimental screenshot. The inspector, attached to namespace PID 40915 (kernel PID 44215), reports four operations matching that client's log: 5,188 bytes read and 35 written, 5,223 in total. No event refers to the second client, PID 40917.*
+
+The result is consistent with PID-scoped attachment. The screenshot does not record when the second client ran relative to the attachment, and a single run does not establish isolation in general or the absence of event loss.
+
 ### Multi-threaded validation
 
 A four-worker fixture shares a configured `SSL_CTX` but uses independent `SSL` objects, sockets and read buffers. Different read sizes make accidental cross-thread argument correlation visible. All workers belonged to kernel process 31947, namespace process 28991.
@@ -179,6 +201,10 @@ A four-worker fixture shares a configured `SSL_CTX` but uses independent `SSL` o
 | **Total** | — | — | **17** | **4** | **20,752** |
 
 All 21 events matched the application logs, including namespace TIDs, operation, requested bytes and results. Combined successful bytes were 20,892 (20,752 read and 140 written). No changes to the instrumentation were required for this fixture. The emitted events were grouped by worker, and the server may service connections serially. This demonstrates correct observed multi-thread identification and correlation, but does not establish overlapping function intervals or stress-test correctness. This multi-thread comparison was manual; it is not part of the 20 automated runs. The integration runner was subsequently extended with a multi-thread mode that performs the same per-thread comparison, and ten consecutive runs passed.
+
+![Terminal screenshot of the four-worker client log beside the inspector output](../assets/multi-thread-demo.png)
+
+*Figure 5. Experimental screenshot from a later run of the same fixture, so the IDs differ from the table above. All 21 operations (17 reads and four writes) match by namespace TID, operation, requested size and result. All four workers belong to namespace process 40991.*
 
 ## 9. Performance observations and limitations
 
