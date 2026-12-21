@@ -14,7 +14,7 @@ cmd/inspector/       Final Go loader, event reader and statistics
 tests/tls/           Single- and multi-threaded TLS clients
 tests/integration/   End-to-end test
 experiments/         Incremental experiments that led to the inspector
-research/            Write-up and development journal
+research/            Technical write-up
 ```
 
 ## Requirements
@@ -114,4 +114,3 @@ gcc -O0 -g experiments/07-thread-demo/thread_demo.c \
 ## Research
 
 - [TLS Runtime Inspection Using eBPF](research/tls-runtime-inspection.md): design, validation and limitations
-- [Development journal](research/development-journal.md): the full experimental record
