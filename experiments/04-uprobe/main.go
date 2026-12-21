@@ -25,7 +25,7 @@ type Event struct {
 
 func run() error {
     spec, err := ebpf.LoadCollectionSpec(
-        "bpf/uprobe.bpf.o",
+        "experiments/04-uprobe/uprobe.bpf.o",
     )
     if err != nil {
         return err
@@ -50,7 +50,7 @@ func run() error {
     }
     defer reader.Close()
 
-    ex, err := link.OpenExecutable("tests/target")
+    ex, err := link.OpenExecutable("experiments/target/target")
     if err != nil {
         return err
     }

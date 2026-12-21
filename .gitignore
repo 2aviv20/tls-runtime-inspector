@@ -1,1 +1,36 @@
+# Local TLS certificates and private keys
 tests/tls/certs/
+*.key
+*.pem
+
+# Compiled object files (including *.bpf.o)
+*.o
+
+# Build directories
+/bin/
+/build/
+/dist/
+
+# Go binaries: `go build` output in the repo root or package directory
+/inspector
+/cmd/inspector/inspector
+/0[1-6]-*
+/experiments/0[1-6]-*/0[1-6]-*
+*.exe
+*.test
+
+# Native experiment and test executables
+/experiments/target/target
+/experiments/07-thread-demo/thread_demo
+/tests/tls/client
+/tests/tls/multi_client
+a.out
+
+# Runtime logs (logs kept as research evidence stay trackable)
+*.log
+!/research/**/*.log
+
+# Coverage
+coverage.out
+coverage.html
+*.coverprofile

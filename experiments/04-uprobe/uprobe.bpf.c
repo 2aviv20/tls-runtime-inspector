@@ -1,3 +1,5 @@
+//go:build ignore
+
 #include <linux/bpf.h>
 #include <linux/ptrace.h>
 #include <bpf/bpf_helpers.h>
@@ -6,8 +8,8 @@
 struct event {
     __u32 pid;
     __u32 tid;
-    __s32 result;
-    __u32 padding;
+    __s32 a;
+    __s32 b;
     __u64 timestamp;
 };
 
@@ -16,8 +18,8 @@ struct {
     __uint(max_entries, 256 * 1024);
 } events SEC(".maps");
 
-SEC("uretprobe/calculate")
-int handle_calculate_return(struct pt_regs *ctx)
+SEC("uprobe/calculate")
+int handle_calculate(struct pt_regs *ctx)
 {
     struct event *e;
 
@@ -35,8 +37,8 @@ int handle_calculate_return(struct pt_regs *ctx)
     e->pid = id >> 32;
     e->tid = (__u32)id;
 
-    e->result = (__s32)PT_REGS_RC(ctx);
-    e->padding = 0;
+    e->a = (__s32)PT_REGS_PARM1(ctx);
+    e->b = (__s32)PT_REGS_PARM2(ctx);
 
     e->timestamp = bpf_ktime_get_ns();
 

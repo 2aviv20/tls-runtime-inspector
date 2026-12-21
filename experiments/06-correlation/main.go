@@ -16,14 +16,18 @@ import (
 )
 
 type Event struct {
-    PID       uint32
-    TID       uint32
-    Timestamp uint64
+    PID        uint32
+    TID        uint32
+    A          int32
+    B          int32
+    Result     int32
+    Padding    uint32
+    DurationNS uint64
 }
 
 func run() error {
     spec, err := ebpf.LoadCollectionSpec(
-        "bpf/events.bpf.o",
+        "experiments/06-correlation/correlation.bpf.o",
     )
     if err != nil {
         return err
@@ -35,10 +39,15 @@ func run() error {
     }
     defer collection.Close()
 
-    program := collection.Programs["handle_getpid"]
+    entryProgram := collection.Programs["handle_entry"]
+
+    returnProgram := collection.Programs["handle_return"]
+
     events := collection.Maps["events"]
 
-    if program == nil || events == nil {
+    if entryProgram == nil ||
+        returnProgram == nil ||
+        events == nil {
         return fmt.Errorf("program or map not found")
     }
 
@@ -48,16 +57,30 @@ func run() error {
     }
     defer reader.Close()
 
-    tp, err := link.Tracepoint(
-        "syscalls",
-        "sys_enter_getpid",
-        program,
+    ex, err := link.OpenExecutable("experiments/target/target")
+    if err != nil {
+        return err
+    }
+
+    ret, err := ex.Uretprobe(
+        "calculate",
+        returnProgram,
         nil,
     )
     if err != nil {
         return err
     }
-    defer tp.Close()
+    defer ret.Close()
+
+    entry, err := ex.Uprobe(
+        "calculate",
+        entryProgram,
+        nil,
+    )
+    if err != nil {
+        return err
+    }
+    defer entry.Close()
 
     stop := make(chan os.Signal, 1)
     signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
@@ -74,8 +97,8 @@ func run() error {
         }
     }()
 
-    fmt.Println("Listening for getpid events...")
-
+    fmt.Println("Listening for correlated function events...")
+    
     for {
         record, err := reader.Read()
 
@@ -99,10 +122,13 @@ func run() error {
         }
 
         fmt.Printf(
-            "PID=%d TID=%d Timestamp=%d\n",
+            "PID=%d TID=%d A=%d B=%d Result=%d Duration=%dns\n",
             event.PID,
             event.TID,
-            event.Timestamp,
+            event.A,
+            event.B,
+            event.Result,
+            event.DurationNS,
         )
     }
 }

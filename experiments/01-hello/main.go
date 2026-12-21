@@ -14,7 +14,7 @@ import (
 func main() {
     // 1. Parse the ELF file
     spec, err := ebpf.LoadCollectionSpec(
-        "bpf/hello.bpf.o",
+        "experiments/01-hello/hello.bpf.o",
     )
     if err != nil {
         log.Fatal(err)

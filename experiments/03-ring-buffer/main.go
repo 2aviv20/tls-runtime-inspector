@@ -18,14 +18,12 @@ import (
 type Event struct {
     PID       uint32
     TID       uint32
-    Result    int32
-    Padding   uint32
     Timestamp uint64
 }
 
 func run() error {
     spec, err := ebpf.LoadCollectionSpec(
-        "bpf/uretprobe.bpf.o",
+        "experiments/03-ring-buffer/events.bpf.o",
     )
     if err != nil {
         return err
@@ -37,7 +35,7 @@ func run() error {
     }
     defer collection.Close()
 
-    program := collection.Programs["handle_calculate_return"]
+    program := collection.Programs["handle_getpid"]
     events := collection.Maps["events"]
 
     if program == nil || events == nil {
@@ -50,22 +48,16 @@ func run() error {
     }
     defer reader.Close()
 
-    ex, err := link.OpenExecutable("tests/target")
-    if err != nil {
-        return err
-    }
-
-    up, err := ex.Uretprobe(
-        "calculate",
+    tp, err := link.Tracepoint(
+        "syscalls",
+        "sys_enter_getpid",
         program,
         nil,
     )
-
     if err != nil {
         return err
     }
-
-    defer up.Close()
+    defer tp.Close()
 
     stop := make(chan os.Signal, 1)
     signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
@@ -82,7 +74,7 @@ func run() error {
         }
     }()
 
-    fmt.Println("Listening for calculate return events...")
+    fmt.Println("Listening for getpid events...")
 
     for {
         record, err := reader.Read()
@@ -107,10 +99,9 @@ func run() error {
         }
 
         fmt.Printf(
-            "PID=%d TID=%d Result=%d Timestamp=%d\n",
+            "PID=%d TID=%d Timestamp=%d\n",
             event.PID,
             event.TID,
-            event.Result,
             event.Timestamp,
         )
     }

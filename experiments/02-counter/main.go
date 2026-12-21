@@ -14,7 +14,7 @@ import (
 
 func main() {
     spec, err := ebpf.LoadCollectionSpec(
-        "bpf/counter.bpf.o",
+        "experiments/02-counter/counter.bpf.o",
     )
     if err != nil {
         log.Fatal(err)
