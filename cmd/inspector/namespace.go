@@ -5,7 +5,7 @@ import (
 	"syscall"
 )
 
-// NamespaceConfig mirrors struct namespace_config in bpf/tls.bpf.c. The device
+// NamespaceConfig mirrors struct namespace_config in bpf/tls.h. The device
 // and inode identify the PID namespace that the BPF program translates IDs into.
 type NamespaceConfig struct {
 	Dev uint64

@@ -5,13 +5,13 @@ import (
 	"fmt"
 )
 
-// Operation values match enum tls_operation in bpf/tls.bpf.c.
+// Operation values match enum tls_operation in bpf/tls.h.
 const (
 	operationRead  uint32 = 1
 	operationWrite uint32 = 2
 )
 
-// Event mirrors struct tls_event in bpf/tls.bpf.c: 40 bytes, with explicit
+// Event mirrors struct tls_event in bpf/tls.h: 40 bytes, with explicit
 // padding so that DurationNS is 8-byte aligned on both sides.
 type Event struct {
 	PID            uint32

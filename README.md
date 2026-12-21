@@ -9,6 +9,7 @@ never read, so no plaintext or key material is collected.
 
 ```text
 bpf/tls.bpf.c        Final eBPF program
+bpf/tls.h            Event ABI and BPF data structures
 cmd/inspector/       Final Go loader, event reader and statistics
 tests/tls/           Single- and multi-threaded TLS clients
 tests/integration/   End-to-end test
@@ -18,7 +19,7 @@ research/            Write-up and development journal
 
 ## Requirements
 
-Linux x86-64 with BTF and uprobe support, Go (version in `go.mod`), Clang, GCC,
+Linux x86-64 with BTF and uprobe support, Go (version in `go.mod`), Clang, GCC, Make,
 libbpf headers, and OpenSSL 3.x with development headers. Loading BPF programs
 requires root. Developed on Ubuntu 22.04 under WSL2.
 
@@ -27,14 +28,10 @@ Run all commands from the repository root; the loaders use root-relative paths.
 ## Build
 
 ```sh
-clang -O2 -g -target bpf -D__TARGET_ARCH_x86 \
-  -I/usr/include/x86_64-linux-gnu \
-  -c bpf/tls.bpf.c -o bpf/tls.bpf.o
-
-go build -o /tmp/tls-inspector ./cmd/inspector
-
-gcc -O0 -g -Wall -Wextra tests/tls/client.c \
-  -o tests/tls/client -lssl -lcrypto
+make                # bpf/tls.bpf.o and build/tls-inspector
+make client         # build/client
+make multi-client   # build/multi_client
+make clean          # remove the files above
 ```
 
 ## Run
@@ -58,10 +55,10 @@ openssl s_server -accept 127.0.0.1:8443 \
   -cert tests/tls/certs/server.crt -key tests/tls/certs/server.key -www
 
 # 2. Client: prints its PID and waits for ENTER
-./tests/tls/client
+./build/client
 
 # 3. Inspector: attach, then press ENTER in the client terminal
-/tmp/tls-inspector -pid <PID>
+./build/tls-inspector -pid <PID>
 ```
 
 Use `-lib` if `libssl.so.3` is not in `/usr/lib/x86_64-linux-gnu/`.
@@ -69,11 +66,10 @@ Use `-lib` if `libssl.so.3` is not in `/usr/lib/x86_64-linux-gnu/`.
 ## Test
 
 ```sh
-go test -v ./cmd/inspector
+make test
 
 # Requires root, the certificate above, and a free port 8443
-bash tests/integration/test_tls.sh single
-bash tests/integration/test_tls.sh multi
+make integration
 ```
 
 ## Experiments
