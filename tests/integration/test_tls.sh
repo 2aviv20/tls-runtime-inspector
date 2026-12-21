@@ -1,0 +1,202 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+cd "$(dirname "$0")/../.."
+
+TMP_DIR=$(mktemp -d)
+
+SERVER_PID=""
+CLIENT_PID=""
+INSPECTOR_PID=""
+
+cleanup() {
+    for pid in "$INSPECTOR_PID" "$CLIENT_PID" "$SERVER_PID"; do
+        if [[ -n "$pid" ]]; then
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+        fi
+    done
+
+    rm -rf "$TMP_DIR"
+}
+
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+fail() {
+    echo "[FAIL] $1"
+
+    for file in "$TMP_DIR"/*.log; do
+        if [[ -f "$file" ]]; then
+            echo "--- $file ---"
+            cat "$file"
+        fi
+    done
+
+    exit 1
+}
+
+wait_for_log() {
+    local file="$1"
+    local pattern="$2"
+    local pid="$3"
+
+    for ((i = 0; i < 100; i++)); do
+        if grep -qF "$pattern" "$file" 2>/dev/null; then
+            return 0
+        fi
+
+        if ! kill -0 "$pid" 2>/dev/null; then
+            fail "Process $pid exited unexpectedly"
+        fi
+
+        sleep 0.1
+    done
+
+    fail "Timeout waiting for: $pattern"
+}
+
+echo "[1/7] Building BPF"
+
+clang -O2 -g -target bpf \
+    -D__TARGET_ARCH_x86 \
+    -I/usr/include/x86_64-linux-gnu \
+    -c bpf/tls.bpf.c \
+    -o bpf/tls.bpf.o
+
+echo "[2/7] Building Inspector and Client"
+
+go build \
+    -o "$TMP_DIR/inspector" \
+    ./cmd/inspector
+
+gcc -O0 -g -Wall -Wextra \
+    tests/tls/client.c \
+    -o "$TMP_DIR/client" \
+    -lssl -lcrypto
+
+echo "[3/7] Starting TLS server"
+
+openssl s_server \
+    -accept 127.0.0.1:8443 \
+    -cert tests/tls/certs/server.crt \
+    -key tests/tls/certs/server.key \
+    -www \
+    > "$TMP_DIR/server.log" 2>&1 &
+
+SERVER_PID=$!
+
+wait_for_log \
+    "$TMP_DIR/server.log" \
+    "ACCEPT" \
+    "$SERVER_PID"
+
+echo "[4/7] Starting TLS client"
+
+mkfifo "$TMP_DIR/client.stdin"
+
+exec 3<>"$TMP_DIR/client.stdin"
+
+"$TMP_DIR/client" \
+    < "$TMP_DIR/client.stdin" \
+    > "$TMP_DIR/client.log" 2>&1 &
+
+CLIENT_PID=$!
+
+wait_for_log \
+    "$TMP_DIR/client.log" \
+    "Press ENTER" \
+    "$CLIENT_PID"
+
+echo "[5/7] Attaching Inspector to PID $CLIENT_PID"
+
+"$TMP_DIR/inspector" \
+    -pid "$CLIENT_PID" \
+    > "$TMP_DIR/inspector.log" 2>&1 &
+
+INSPECTOR_PID=$!
+
+wait_for_log \
+    "$TMP_DIR/inspector.log" \
+    "All four probes attached." \
+    "$INSPECTOR_PID"
+
+echo "[6/7] Releasing TLS client"
+
+printf '\n' >&3
+
+wait_for_log \
+    "$TMP_DIR/client.log" \
+    "Total received:" \
+    "$CLIENT_PID"
+
+wait "$CLIENT_PID" || fail "TLS client failed"
+CLIENT_PID=""
+
+# Wait until the number of captured events
+# matches the number reported by the client.
+
+EXPECTED_CALLS=$(grep -cE \
+    '^SSL_(read|write):' \
+    "$TMP_DIR/client.log")
+
+for ((i = 0; i < 100; i++)); do
+    CAPTURED_CALLS=$(grep -c '^PID=' \
+        "$TMP_DIR/inspector.log" || true)
+
+    if [[ "$CAPTURED_CALLS" -ge "$EXPECTED_CALLS" ]]; then
+        break
+    fi
+
+    sleep 0.1
+done
+
+kill -INT "$INSPECTOR_PID"
+
+wait "$INSPECTOR_PID" || fail "Inspector failed"
+INSPECTOR_PID=""
+
+exec 3>&-
+
+echo "[7/7] Comparing results"
+
+sed -nE \
+    's/^SSL_(read|write): requested=([0-9-]+) result=([0-9-]+)$/\1 \2 \3/p' \
+    "$TMP_DIR/client.log" \
+    | tr '[:lower:]' '[:upper:]' \
+    > "$TMP_DIR/expected.txt"
+
+sed -nE \
+    's/.*OP=(READ|WRITE) Requested=([0-9-]+) Result=([0-9-]+).*/\1 \2 \3/p' \
+    "$TMP_DIR/inspector.log" \
+    > "$TMP_DIR/actual.txt"
+
+if ! diff -u \
+    "$TMP_DIR/expected.txt" \
+    "$TMP_DIR/actual.txt"; then
+
+    fail "Captured events do not match client events"
+fi
+
+if ! grep -q '^PID=' "$TMP_DIR/inspector.log"; then
+    fail "No events captured"
+fi
+
+TARGET_PID=$(sed -nE \
+    's/^PID: ([0-9]+)$/\1/p' \
+    "$TMP_DIR/client.log" | head -n 1)
+
+if grep '^PID=' "$TMP_DIR/inspector.log" \
+    | grep -qv "NS_PID=$TARGET_PID "; then
+
+    fail "Unexpected namespace PID"
+fi
+
+echo
+cat "$TMP_DIR/inspector.log"
+
+echo
+echo "[PASS] TLS Integration Test"
+echo "Validated $EXPECTED_CALLS TLS operations"
