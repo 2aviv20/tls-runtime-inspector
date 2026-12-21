@@ -4,6 +4,25 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 
+MODE="${1:-single}"
+
+case "$MODE" in
+    single)
+        CLIENT_SOURCE="tests/tls/client.c"
+        EXPECTED_THREADS=1
+        ;;
+    multi)
+        CLIENT_SOURCE="tests/tls/multi_client.c"
+        EXPECTED_THREADS=4
+        ;;
+    *)
+        echo "Usage: $0 [single|multi]"
+        exit 1
+        ;;
+esac
+
+echo "Test mode: $MODE"
+
 TMP_DIR=$(mktemp -d)
 
 SERVER_PID=""
@@ -73,9 +92,9 @@ go build \
     ./cmd/inspector
 
 gcc -O0 -g -Wall -Wextra \
-    tests/tls/client.c \
+    "$CLIENT_SOURCE" \
     -o "$TMP_DIR/client" \
-    -lssl -lcrypto
+    -lssl -lcrypto -pthread
 
 echo "[3/7] Starting TLS server"
 
@@ -127,20 +146,48 @@ echo "[6/7] Releasing TLS client"
 
 printf '\n' >&3
 
-wait_for_log \
-    "$TMP_DIR/client.log" \
-    "Total received:" \
-    "$CLIENT_PID"
+# Both clients exit with status 0 only after a complete exchange,
+# so wait up to 30 seconds for the process itself.
+
+for ((i = 0; i < 300; i++)); do
+    if ! kill -0 "$CLIENT_PID" 2>/dev/null; then
+        break
+    fi
+
+    sleep 0.1
+done
+
+if kill -0 "$CLIENT_PID" 2>/dev/null; then
+    fail "TLS client timeout"
+fi
 
 wait "$CLIENT_PID" || fail "TLS client failed"
 CLIENT_PID=""
 
+TARGET_PID=$(sed -nE \
+    's/^PID: ([0-9]+)$/\1/p' \
+    "$TMP_DIR/client.log" | head -n 1)
+
+# Normalize the client log to "TID OPERATION REQUESTED RESULT".
+# The single-threaded client does not print a TID: it equals its PID.
+# A stable sort by TID keeps the event order within each thread and
+# ignores the order in which different threads were scheduled.
+
+if [[ "$MODE" == "single" ]]; then
+    sed -nE \
+        "s/^SSL_(read|write): requested=([0-9-]+) result=([0-9-]+)$/$TARGET_PID \1 \2 \3/p" \
+        "$TMP_DIR/client.log" \
+        | tr '[:lower:]' '[:upper:]'
+else
+    sed -nE \
+        's/^Worker=[0-9]+ TID=([0-9]+) OP=(READ|WRITE) Requested=([0-9-]+) Result=([0-9-]+)$/\1 \2 \3 \4/p' \
+        "$TMP_DIR/client.log"
+fi | sort -s -n -k1,1 > "$TMP_DIR/expected.txt"
+
 # Wait until the number of captured events
 # matches the number reported by the client.
 
-EXPECTED_CALLS=$(grep -cE \
-    '^SSL_(read|write):' \
-    "$TMP_DIR/client.log")
+EXPECTED_CALLS=$(wc -l < "$TMP_DIR/expected.txt")
 
 for ((i = 0; i < 100; i++)); do
     CAPTURED_CALLS=$(grep -c '^PID=' \
@@ -163,14 +210,9 @@ exec 3>&-
 echo "[7/7] Comparing results"
 
 sed -nE \
-    's/^SSL_(read|write): requested=([0-9-]+) result=([0-9-]+)$/\1 \2 \3/p' \
-    "$TMP_DIR/client.log" \
-    | tr '[:lower:]' '[:upper:]' \
-    > "$TMP_DIR/expected.txt"
-
-sed -nE \
-    's/.*OP=(READ|WRITE) Requested=([0-9-]+) Result=([0-9-]+).*/\1 \2 \3/p' \
+    's/.* NS_TID=([0-9]+) OP=(READ|WRITE) Requested=([0-9-]+) Result=([0-9-]+).*/\1 \2 \3 \4/p' \
     "$TMP_DIR/inspector.log" \
+    | sort -s -n -k1,1 \
     > "$TMP_DIR/actual.txt"
 
 if ! diff -u \
@@ -184,9 +226,11 @@ if ! grep -q '^PID=' "$TMP_DIR/inspector.log"; then
     fail "No events captured"
 fi
 
-TARGET_PID=$(sed -nE \
-    's/^PID: ([0-9]+)$/\1/p' \
-    "$TMP_DIR/client.log" | head -n 1)
+CAPTURED_THREADS=$(cut -d ' ' -f 1 "$TMP_DIR/actual.txt" | sort -u | wc -l)
+
+if [[ "$CAPTURED_THREADS" -ne "$EXPECTED_THREADS" ]]; then
+    fail "Expected $EXPECTED_THREADS threads, captured $CAPTURED_THREADS"
+fi
 
 if grep '^PID=' "$TMP_DIR/inspector.log" \
     | grep -qv "NS_PID=$TARGET_PID "; then
@@ -199,4 +243,4 @@ cat "$TMP_DIR/inspector.log"
 
 echo
 echo "[PASS] TLS Integration Test"
-echo "Validated $EXPECTED_CALLS TLS operations"
+echo "Validated $EXPECTED_CALLS TLS operations across $CAPTURED_THREADS thread(s)"

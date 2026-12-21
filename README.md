@@ -72,7 +72,8 @@ Use `-lib` if `libssl.so.3` is not in `/usr/lib/x86_64-linux-gnu/`.
 go test -v ./cmd/inspector
 
 # Requires root, the certificate above, and a free port 8443
-bash tests/integration/test_tls.sh
+bash tests/integration/test_tls.sh single
+bash tests/integration/test_tls.sh multi
 ```
 
 ## Experiments

@@ -1,3 +1,6 @@
+# Private local notes
+/notes/
+
 # Local TLS certificates and private keys
 tests/tls/certs/
 *.key
