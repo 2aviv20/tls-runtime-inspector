@@ -58,6 +58,71 @@ struct {
     __type(value, struct namespace_config);
 } config SEC(".maps");
 
+_Static_assert(
+    sizeof(struct call_key) == 16,
+    "Invalid call_key size"
+);
+
+_Static_assert(
+    sizeof(struct call_state) == 16,
+    "Invalid call_state size"
+);
+
+_Static_assert(
+    sizeof(struct tls_event) == 40,
+    "Invalid tls_event size"
+);
+
+_Static_assert(
+    sizeof(struct namespace_config) == 16,
+    "Invalid namespace_config size"
+);
+
+_Static_assert(
+    __builtin_offsetof(struct tls_event, pid) == 0,
+    "Invalid PID offset"
+);
+
+_Static_assert(
+    __builtin_offsetof(struct tls_event, tid) == 4,
+    "Invalid TID offset"
+);
+
+_Static_assert(
+    __builtin_offsetof(struct tls_event, ns_pid) == 8,
+    "Invalid namespace PID offset"
+);
+
+_Static_assert(
+    __builtin_offsetof(struct tls_event, ns_tid) == 12,
+    "Invalid namespace TID offset"
+);
+
+_Static_assert(
+    __builtin_offsetof(struct tls_event, operation) == 16,
+    "Invalid operation offset"
+);
+
+_Static_assert(
+    __builtin_offsetof(struct tls_event, requested_bytes) == 20,
+    "Invalid requested bytes offset"
+);
+
+_Static_assert(
+    __builtin_offsetof(struct tls_event, result) == 24,
+    "Invalid result offset"
+);
+
+_Static_assert(
+    __builtin_offsetof(struct tls_event, padding) == 28,
+    "Invalid padding offset"
+);
+
+_Static_assert(
+    __builtin_offsetof(struct tls_event, duration_ns) == 32,
+    "Invalid duration offset"
+);
+
 static __always_inline int handle_entry(
     struct pt_regs *ctx,
     __u32 operation)
