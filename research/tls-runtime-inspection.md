@@ -4,7 +4,7 @@
 
 **Research prototype · Linux x86-64 · C · Go · OpenSSL 3.x**  
 **Research checkpoint:** 21 December 2026  
-**Repository:** [tls-runtime-inspector](https://github.com/2aviv20/tls-runtime-inspector) · [Full development and research journal](development-journal.md)
+**Repository:** [tls-runtime-inspector](https://github.com/2aviv20/tls-runtime-inspector)
 
 ## 1. Abstract
 
@@ -199,7 +199,7 @@ The prototype also has known reliability boundaries: same-operation nesting, sta
 
 The research demonstrates a working metadata-only TLS runtime inspector built from native ABI analysis and Linux BPF primitives. The most significant findings are the differences between legacy and extended OpenSSL APIs, the need for task-aware call correlation, and the experimentally resolved WSL2 PID namespace discrepancy. The local experiments support the correctness of the observed argument/result records and aggregation in the exercised scenarios.
 
-The remaining work is intentionally focused: one controlled runtime error experiment, explicit loss counters, a reproducible overhead benchmark and a resource-cleanup check. These results will be added to this write-up only when measured. The [development journal](development-journal.md) provides the full experimental sequence, selected disassembly, debugging details, reproducibility commands and technical notes.
+The remaining work is intentionally focused: one controlled runtime error experiment, explicit loss counters, a reproducible overhead benchmark and a resource-cleanup check. These results will be added to this write-up only when measured.
 
 ### Technical references
 
