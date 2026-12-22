@@ -281,6 +281,10 @@ Four workers share an `SSL_CTX` but use separate `SSL` objects, sockets and buff
 
 All 12 events matched the client's log, with 184 bytes transferred. The server handles connections one at a time. The run therefore demonstrates correct thread identification and correlation, but not overlapping function intervals or behavior under stress.
 
+![Terminal screenshot of the inspector reporting the synthetic messages of four worker threads, beside the TLS server and the monitored client](../assets/plaintext-multi-thread-demo.png)
+
+*Figure 4. Experimental screenshot from a separate run, so the IDs differ from the table above. Four workers in one client process, namespace PID 56777 and kernel PID 60827, each send a different synthetic message. The inspector window has scrolled: 11 of the 12 events are visible, and worker 0's `SSL_write` is not. The visible events match the client's log by namespace TID (56788–56791, kernel TIDs 60838–60841), requested size and result, and the captured messages match the server's output.*
+
 ### Resource cleanup checks
 
 One Go type owns the BPF collection, ring buffer reader and probe links. At shutdown, closing the reader unblocks the event loop. The same cleanup path then runs as after a failed initialization: links are closed in reverse order of attachment, then the reader (a no-op if already closed), then the collection.

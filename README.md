@@ -111,6 +111,16 @@ server's. The final read returns 0 because the server closed the TLS session. Ke
 This is a single recorded run. It does not break TLS: the data is read inside an endpoint
 that already holds the plaintext, using root privileges on that machine.
 
+![Terminal screenshot: the Inspector reporting the synthetic messages of four worker threads in client PID 56777, beside the TLS server and the client](assets/plaintext-multi-thread-demo.png)
+
+In a second run, four worker threads of one client process each send a different synthetic
+message. The Inspector window has scrolled, so 11 of the 12 events are visible; worker
+0's `SSL_write` is not. The visible events match the client's log by namespace TID
+(56788–56791), requested size, and result, and the captured messages match the server's
+output. Kernel PID 60827 and namespace PID 56777 identify the same process, and each
+thread likewise has a kernel TID and a namespace TID. The run does not show that calls in
+different threads overlapped.
+
 ## Build and Run
 
 ### Requirements
