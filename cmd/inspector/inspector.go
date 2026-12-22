@@ -30,6 +30,16 @@ func NewInspector(pid int, libraryPath string) (*Inspector, error) {
 		return nil, fmt.Errorf("load BPF spec: %w", err)
 	}
 
+	if isTestExecutable(pid) {
+		capturePayload := spec.Variables["capture_payload"]
+		if capturePayload == nil {
+			return nil, fmt.Errorf("capture_payload variable not found")
+		}
+		if err := capturePayload.Set(uint32(1)); err != nil {
+			return nil, fmt.Errorf("enable payload capture: %w", err)
+		}
+	}
+
 	collection, err := ebpf.NewCollection(spec)
 	if err != nil {
 		return nil, fmt.Errorf("load BPF collection: %w", err)

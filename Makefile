@@ -11,7 +11,7 @@ INSPECTOR  := build/tls-inspector
 
 GO_SOURCES := $(filter-out %_test.go,$(wildcard cmd/inspector/*.go))
 
-.PHONY: all bpf inspector client multi-client test integration clean
+.PHONY: all bpf inspector client multi-client server test integration clean
 
 all: bpf inspector
 
@@ -22,6 +22,8 @@ inspector: $(INSPECTOR)
 client: build/client
 
 multi-client: build/multi_client
+
+server: build/server
 
 $(BPF_OBJECT): bpf/tls.bpf.c bpf/tls.h
 	$(CLANG) $(BPF_CFLAGS) -c $< -o $@

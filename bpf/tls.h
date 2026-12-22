@@ -3,6 +3,8 @@
 
 #include <linux/types.h>
 
+#define MAX_DATA_SIZE 64
+
 enum tls_operation {
     TLS_READ  = 1,
     TLS_WRITE = 2
@@ -16,8 +18,12 @@ struct call_key {
 
 struct call_state {
     __u64 start_ns;
+    __u64 buf;                  /* saved SSL_write/SSL_read buffer pointer */
     __s32 requested_bytes;
     __u32 padding;
+    __u32 captured_size;
+    __s32 read_err;            
+    char readUserData[MAX_DATA_SIZE];
 };
 
 struct tls_event {
@@ -30,6 +36,9 @@ struct tls_event {
     __s32 result;
     __u32 padding;
     __u64 duration_ns;
+    __u32 captured_size;
+    char data[MAX_DATA_SIZE];
+    __u32 tail_padding;
 };
 
 struct namespace_config {
@@ -43,12 +52,12 @@ _Static_assert(
 );
 
 _Static_assert(
-    sizeof(struct call_state) == 16,
+    sizeof(struct call_state) == 96,
     "Invalid call_state size"
 );
 
 _Static_assert(
-    sizeof(struct tls_event) == 40,
+    sizeof(struct tls_event) == 112,
     "Invalid tls_event size"
 );
 
@@ -100,6 +109,21 @@ _Static_assert(
 _Static_assert(
     __builtin_offsetof(struct tls_event, duration_ns) == 32,
     "Invalid duration offset"
+);
+
+_Static_assert(
+    __builtin_offsetof(struct tls_event, captured_size) == 40,
+    "Invalid captured size offset"
+);
+
+_Static_assert(
+    __builtin_offsetof(struct tls_event, data) == 44,
+    "Invalid data offset"
+);
+
+_Static_assert(
+    __builtin_offsetof(struct tls_event, tail_padding) == 108,
+    "Invalid tail padding offset"
 );
 
 #endif

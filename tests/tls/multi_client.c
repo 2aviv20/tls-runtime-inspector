@@ -75,16 +75,19 @@ static void *worker(void *arg)
     if (SSL_connect(ssl) != 1)
         goto cleanup;
 
-    const char request[] =
-        "GET / HTTP/1.0\r\n"
-        "Host: localhost\r\n"
-        "\r\n";
+    /* A different message per worker makes any mix-up between threads visible. */
+    char message[64];
 
-    int requested = sizeof(request) - 1;
+    int requested = snprintf(
+        message,
+        sizeof(message),
+        "Hello from TLS worker %d\n",
+        args->id
+    );
 
     int written = SSL_write(
         ssl,
-        request,
+        message,
         requested
     );
 

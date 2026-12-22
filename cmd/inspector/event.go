@@ -11,8 +11,13 @@ const (
 	operationWrite uint32 = 2
 )
 
-// Event mirrors struct tls_event in bpf/tls.h: 40 bytes, with explicit
-// padding so that DurationNS is 8-byte aligned on both sides.
+// maxDataSize matches MAX_DATA_SIZE in bpf/tls.h.
+const maxDataSize = 64
+
+// Event mirrors struct tls_event in bpf/tls.h: 112 bytes. Padding aligns
+// DurationNS to 8 bytes, and TailPadding rounds the size to a multiple of 8.
+//
+// CapturedSize and Data are zero unless the target is a test executable.
 type Event struct {
 	PID            uint32
 	TID            uint32
@@ -23,6 +28,9 @@ type Event struct {
 	Result         int32
 	Padding        uint32
 	DurationNS     uint64
+	CapturedSize   uint32
+	Data           [maxDataSize]byte
+	TailPadding    uint32
 }
 
 // decodeEvent decodes one ring buffer sample. The size must match exactly, so
@@ -38,15 +46,20 @@ func decodeEvent(sample []byte) (Event, error) {
 		return Event{}, fmt.Errorf("decode event: %w", err)
 	}
 
+	if event.CapturedSize > maxDataSize {
+		return Event{}, fmt.Errorf("invalid captured size: got %d, maximum %d", event.CapturedSize, maxDataSize)
+	}
+
 	return event, nil
 }
 
 // String returns the event line format that tests/integration/test_tls.sh parses.
 func (e Event) String() string {
 	return fmt.Sprintf(
-		"PID=%d TID=%d NS_PID=%d NS_TID=%d OP=%s Requested=%d Result=%d Duration=%dns",
+		"PID=%d TID=%d NS_PID=%d NS_TID=%d OP=%s Requested=%d Result=%d Duration=%dns CapturedSize=%d, Data=%s",
 		e.PID, e.TID, e.NSPID, e.NSTID,
 		operationName(e.Operation), e.RequestedBytes, e.Result, e.DurationNS,
+		e.CapturedSize, e.Data[:e.CapturedSize],
 	)
 }
 

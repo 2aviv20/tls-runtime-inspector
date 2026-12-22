@@ -81,16 +81,13 @@ int main(void)
     printf("TLS: %s\n", SSL_get_version(ssl));
     printf("Cipher: %s\n", SSL_get_cipher(ssl));
 
-    const char request[] =
-        "GET / HTTP/1.0\r\n"
-        "Host: localhost\r\n"
-        "\r\n";
+    const char message[] = "Hello from TLS client\n";
 
-    int requested = sizeof(request) - 1;
+    int requested = sizeof(message) - 1;
 
     int written = SSL_write(
         ssl,
-        request,
+        message,
         requested
     );
 

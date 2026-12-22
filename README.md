@@ -9,13 +9,20 @@ consumes the resulting events.
 
 Each event records the requested byte count, signed return value, call duration, and
 process and thread IDs. IDs are reported both as the kernel sees them and as they
-appear in the target's PID namespace; under WSL2 the two differ. Application buffers
-are never read, so no plaintext or key material is collected.
+appear in the target's PID namespace; under WSL2 the two differ.
+
+The project also examines where plaintext exists relative to TLS encryption. At the
+OpenSSL API, `SSL_write` input is not yet encrypted and `SSL_read` output is already
+decrypted, so a probe there can read data that is ciphertext on the network. This is
+demonstrated only with this repository's own test programs. At startup, the Inspector
+checks whether the target process runs one of the executables built from `tests/tls`. For
+any other process, the BPF programs are loaded without payload capture and report
+metadata only.
 
 **Research write-up: [TLS Runtime Inspection Using eBPF](research/tls-runtime-inspection.md)**
 covers the OpenSSL binary analysis, x86-64 calling conventions, probe mechanics,
-entry/return correlation, the PID namespace investigation, the C/Go event ABI, and
-experimental validation.
+entry/return correlation, the TLS plaintext boundary, BPF verifier constraints, the PID
+namespace investigation, the C/Go event ABI, and experimental validation.
 
 ## Research Inspiration
 
@@ -32,12 +39,16 @@ reproduction of Odigos' implementation.
 
 - **Per-thread correlation:** in-flight calls are keyed by `pid_tgid` and operation, so
   neither threads nor reads and writes within a thread overwrite each other.
+- **User-space memory access:** `SSL_write` buffers are read at entry and `SSL_read`
+  buffers at return, up to 64 bytes, and only for the test executables.
 - **Namespace-aware identity:** the target's PID namespace is resolved at startup and
   used in the BPF program to translate both PID and TID.
 - **Signed results:** zero and negative return values count as calls but never
   contribute to byte totals.
 - **Explicit event ABI:** compile-time assertions in C and unit tests in Go check the
-  40-byte layout independently.
+  112-byte layout independently.
+- **Latency:** each call is timed with the kernel's monotonic clock. The interval excludes
+  the payload copy but still includes part of the probe cost.
 - **Single resource owner:** one Go type holds the BPF collection, probe links, and ring
   buffer reader, and releases them after a failed startup as well as at shutdown.
 
@@ -58,43 +69,47 @@ flowchart TB
     end
     app -- "call" --> entry
     app -- "return" --> ret
-    entry -- "size, start time" --> inflight
+    entry -- "size, start time,<br/>buffer address" --> inflight
     inflight -- "saved state" --> ret
     config -- "PID namespace" --> ret
-    ret -- "40-byte event" --> events
+    app -. "SSL_write input<br/>(test executables only)" .-> entry
+    app -. "SSL_read output<br/>(test executables only)" .-> ret
+    ret -- "112-byte event" --> events
     go -. "namespace device and inode" .-> config
     events --> go
 ```
 
-At startup, the Go Inspector loads `bpf/tls.bpf.o`, writes the device and inode of the
+At startup, the Go Inspector compares the target's executable with the test programs in
+`build/` and enables payload capture only on a match. It loads `bpf/tls.bpf.o`, writes the device and inode of the
 target's PID namespace to the `config` map, and attaches the return probes followed by
 the entry probes. Attachment is limited to the target PID.
 
-In the kernel, the entry probe saves the requested size and start time. The return probe
-looks up that state, computes the duration, translates the IDs, and submits an event if
-the ring buffer has space. It then deletes the state either way. The Inspector decodes
-and prints the events, and reports per-operation statistics on Ctrl+C.
+In the kernel, the entry probe saves the requested size, buffer address, and start time.
+With capture enabled, it also copies the `SSL_write` input. The return probe looks up that
+state, computes the duration, translates the IDs, and submits an event if the ring buffer
+has space. With capture enabled, it first copies the `SSL_read` output. It then deletes
+the state either way. The Inspector decodes and prints the events, and reports
+per-operation statistics on Ctrl+C.
 
 ## Runtime Demo
 
-![Terminal screenshot: the Inspector attached to PID 40915 while a second client, PID 40917, runs unmonitored](assets/runtime-demo.png)
+![Terminal screenshot: the Inspector reporting the synthetic messages of client PID 45500, above the TLS server and the client](assets/plaintext-demo.png)
 
-Two identical clients connect to the same local server, with the Inspector attached only
-to PID 40915. It reports that client's four operations, matching the client's own log:
-5188 bytes read and 35 written, 5223 in total. The events carry kernel PID 44215 and
-namespace PID 40915. None refers to the unmonitored client, PID 40917.
+The Inspector is attached to the local test client, which exchanges one message with the
+local test server over TLS 1.3 (`TLS_AES_256_GCM_SHA384`):
 
-This is a single recorded run, not proof of process isolation in general or of lossless
-capture.
+| Operation | Requested | Result | CapturedSize | Duration |
+|---|---:|---:|---:|---:|
+| WRITE | 22 | 22 | 22 | 36099 ns |
+| READ | 4096 | 22 | 22 | 227271 ns |
+| READ | 4096 | 0 | 0 | 103530 ns |
 
-## Multi-threaded Validation
+The sizes and results match the client's own output, and the captured messages match the
+server's. The final read returns 0 because the server closed the TLS session. Kernel PID
+49068 and namespace PID 45500 identify the same process.
 
-Four workers in one process read with different buffer sizes (1024, 2048, 3072, and 4096
-bytes), so any mix-up between threads would be visible. In the
-[recorded run](assets/multi-thread-demo.png), all 21 operations (17 reads and 4 writes)
-match the client's log by namespace TID. The run does not show that calls in different
-threads overlapped; see the
-[analysis](research/tls-runtime-inspection.md#multi-threaded-validation).
+This is a single recorded run. It does not break TLS: the data is read inside an endpoint
+that already holds the plaintext, using root privileges on that machine.
 
 ## Build and Run
 
@@ -121,6 +136,7 @@ files by root-relative paths.
 make                # bpf/tls.bpf.o and build/tls-inspector
 make client         # build/client
 make multi-client   # build/multi_client
+make server         # build/server
 ```
 
 ### Create a test certificate
@@ -141,9 +157,8 @@ openssl req -x509 -newkey rsa:2048 \
 Use three terminals:
 
 ```bash
-# 1. Local TLS server
-openssl s_server -accept 127.0.0.1:8443 \
-  -cert tests/tls/certs/server.crt -key tests/tls/certs/server.key -www
+# 1. Local TLS server: handles one connection, then exits
+./build/server
 ```
 
 ```bash
@@ -159,6 +174,8 @@ sudo ./build/tls-inspector -pid <PID>
 After the Inspector prints `All four probes attached.`, press ENTER in the client
 terminal. Press Ctrl+C in the Inspector terminal to print the statistics.
 
+For the multi-threaded client, run `./build/server 4` and `./build/multi_client` instead.
+
 Use `-lib` if `libssl.so.3` is not in `/usr/lib/x86_64-linux-gnu/`.
 
 ## Validation
@@ -172,14 +189,17 @@ make integration
 
 | Check | Coverage |
 |---|---|
-| 7 Go unit tests | Event size and field offsets, statistics aggregation |
-| 13 compile-time assertions | C structure sizes and event field offsets |
-| Single-threaded integration test | 4 operations compared with the client's log |
-| Multi-threaded integration test | 21 operations across 4 threads, compared per thread |
+| 8 Go unit tests | Event size, field offsets, and decoding; statistics aggregation |
+| 16 compile-time assertions | C structure sizes and event field offsets |
+| Single-threaded integration test | 3 operations compared with the client's log |
+| Multi-threaded integration test | 12 operations across 4 threads, compared per thread |
 
-Both integration tests compare the operation, requested size, return value, and namespace
-TID of each event with the log written by the client itself. Operation counts depend on
-the server's response; those above are from recorded runs.
+Both integration tests compare the operation, requested size, return value, namespace TID,
+and captured message of each event with the client's log and the fixed test messages. They
+also require both sides to close the TLS session cleanly. Each worker thread sends a
+different message and uses a different read size, so any mix-up between threads would be
+visible. The test does not show that calls in different threads overlapped; see the
+[analysis](research/tls-runtime-inspection.md#multi-threaded-validation).
 
 ## Repository Structure
 
@@ -190,7 +210,7 @@ the server's response; those above are from recorded runs.
 │   └── tls.h             Event ABI, data structures, and assertions
 ├── cmd/inspector/        Go Inspector and its unit tests
 ├── tests/
-│   ├── tls/              Single- and multi-threaded OpenSSL clients
+│   ├── tls/              OpenSSL test server and clients
 │   └── integration/      End-to-end test script
 ├── experiments/          Earlier programs, one concept each
 ├── research/             Technical write-up
@@ -199,7 +219,7 @@ the server's response; those above are from recorded runs.
 ```
 
 The Inspector does not depend on anything in `experiments/`. Those programs are kept
-as a record of the steps that led to it:
+as a record of the steps that led to it, and of verifier behavior it relies on:
 
 | Directory | Topic |
 |---|---|
@@ -210,6 +230,7 @@ as a record of the steps that led to it:
 | `05-uretprobe` | Function return values |
 | `06-correlation` | Entry/return correlation and duration |
 | `07-thread-demo` | PID and TID identity across threads (native C) |
+| `09-verifier-bounds` | Bounds check required for a variable stack offset (BPF only, no loader) |
 
 <details>
 <summary>Building and running the experiments</summary>
@@ -248,7 +269,9 @@ gcc -O0 -g experiments/07-thread-demo/thread_demo.c \
 - Tested only on Linux x86-64 under WSL2 (Ubuntu 22.04, kernel 5.15, OpenSSL 3.0.2).
 - Covers only the legacy `SSL_read` and `SSL_write` functions, not the `_ex` or
   early-data variants.
-- Does not capture application payloads, by design.
+- Reports payload only for `build/client`, `build/multi_client`, and `build/server`,
+  truncated to 64 bytes. The executable is checked once, at startup.
+- Reports `CapturedSize=0` both when capture is disabled and when a memory read fails.
 - Does not support recursive calls to the same operation within one thread.
 - Does not count lost events, for example when the ring buffer is full.
 - May discard events still queued at shutdown.

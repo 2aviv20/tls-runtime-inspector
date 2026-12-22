@@ -5,6 +5,7 @@
 
 #include "tls.h"
 
+
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 1024);
@@ -26,6 +27,52 @@ struct {
     __type(value, struct namespace_config);
 } config SEC(".maps");
 
+
+
+/* Set by the Inspector before loading, and only if the target is one of the
+ * test executables from tests/tls. Otherwise no application buffer is read. */
+const volatile __u32 capture_payload = 0;
+
+static __always_inline int read_data_from_user(struct call_state *state, const void *buffer_ptr,__s32 max_bytes)
+{
+   if (max_bytes <= 0) {
+        state->read_err = -22;
+        return 0;
+    }
+
+    if (!buffer_ptr) {
+        state->read_err = -14;
+        return 0;
+    }
+
+    if (!capture_payload)
+        return 0;
+
+   __u32 copy_size = (__u32)max_bytes;
+    if (copy_size > MAX_DATA_SIZE)
+        copy_size = MAX_DATA_SIZE;
+
+    copy_size &= (MAX_DATA_SIZE - 1);
+    if (copy_size == 0)
+        copy_size = MAX_DATA_SIZE;
+
+
+    long ret = bpf_probe_read_user(
+        state->readUserData,
+        copy_size,
+        buffer_ptr
+    );
+
+    state->read_err = (__s32)ret;
+
+    if (ret != 0)
+        return 0;
+
+    state->captured_size = copy_size;
+
+    return 0;
+}
+
 static __always_inline int handle_entry(
     struct pt_regs *ctx,
     __u32 operation)
@@ -36,11 +83,24 @@ static __always_inline int handle_entry(
         .padding = 0
     };
 
-    struct call_state state = {
-        .start_ns = bpf_ktime_get_ns(),
+   struct call_state state = {
         .requested_bytes = (__s32)PT_REGS_PARM3(ctx),
-        .padding = 0
+        .padding = 0,
+        .captured_size = 0,
+        .read_err = 0,
+        .buf = (__u64)PT_REGS_PARM2(ctx),
     };
+    
+    if (operation == TLS_WRITE) {
+        read_data_from_user(
+            &state,
+            (const void *)(unsigned long)state.buf,
+            state.requested_bytes
+        );
+    }
+
+    /* Taken after the payload copy, so that the duration excludes it. */
+    state.start_ns = bpf_ktime_get_ns();
 
     bpf_map_update_elem(
         &inflight,
@@ -82,6 +142,18 @@ static __always_inline int handle_return(
     if (!state)
         return 0;
 
+    __s32 result = (__s32)PT_REGS_RC(ctx);
+
+    if (operation == TLS_READ && result > 0) {
+        __s32 readable = result < state->requested_bytes
+            ? result
+            : state->requested_bytes;
+        read_data_from_user(
+            state,
+            (const void *)(unsigned long)state->buf,
+            readable
+        );
+    }
     __u32 config_key = 0;
 
     struct namespace_config *cfg =
@@ -120,10 +192,29 @@ static __always_inline int handle_return(
 
         e->operation = operation;
         e->requested_bytes = state->requested_bytes;
-        e->result = (__s32)PT_REGS_RC(ctx);
+        e->result = result;
         e->padding = 0;
-
+        e->tail_padding = 0;
         e->duration_ns = end_ns - state->start_ns;
+
+        __u32 cap = state->captured_size;
+        if (cap > MAX_DATA_SIZE)
+            cap = 0;
+
+        /* A failed write sent nothing, although its input was copied at entry. */
+        if (result <= 0)
+            cap = 0;
+
+        e->captured_size = cap;
+        __builtin_memset(e->data, 0, sizeof(e->data));
+
+        if (cap > 0) {
+            /* Clamp with a mask/check so the verifier stays happy on older kernels. */
+            cap &= (MAX_DATA_SIZE - 1);
+            if (cap == 0)
+                cap = MAX_DATA_SIZE;
+            __builtin_memcpy(e->data, state->readUserData, MAX_DATA_SIZE);
+        }
 
         bpf_ringbuf_submit(e, 0);
     }

@@ -9,10 +9,12 @@ MODE="${1:-single}"
 case "$MODE" in
     single)
         CLIENT_SOURCE="tests/tls/client.c"
+        CLIENT_BINARY="build/client"
         EXPECTED_THREADS=1
         ;;
     multi)
         CLIENT_SOURCE="tests/tls/multi_client.c"
+        CLIENT_BINARY="build/multi_client"
         EXPECTED_THREADS=4
         ;;
     *)
@@ -85,31 +87,38 @@ clang -O2 -g -target bpf \
     -c bpf/tls.bpf.c \
     -o bpf/tls.bpf.o
 
-echo "[2/7] Building Inspector and Client"
+echo "[2/7] Building Inspector, client and server"
 
 go build \
     -o "$TMP_DIR/inspector" \
     ./cmd/inspector
 
+# The Inspector captures payload only from the test executables in build/.
+
+mkdir -p build
+
 gcc -O0 -g -Wall -Wextra \
     "$CLIENT_SOURCE" \
-    -o "$TMP_DIR/client" \
+    -o "$CLIENT_BINARY" \
     -lssl -lcrypto -pthread
+
+gcc -O0 -g -Wall -Wextra \
+    tests/tls/server.c \
+    -o "$TMP_DIR/server" \
+    -lssl -lcrypto
 
 echo "[3/7] Starting TLS server"
 
-openssl s_server \
-    -accept 127.0.0.1:8443 \
-    -cert tests/tls/certs/server.crt \
-    -key tests/tls/certs/server.key \
-    -www \
+# The server exits after one connection per client thread.
+
+"$TMP_DIR/server" "$EXPECTED_THREADS" \
     > "$TMP_DIR/server.log" 2>&1 &
 
 SERVER_PID=$!
 
 wait_for_log \
     "$TMP_DIR/server.log" \
-    "ACCEPT" \
+    "listening on" \
     "$SERVER_PID"
 
 echo "[4/7] Starting TLS client"
@@ -118,7 +127,7 @@ mkfifo "$TMP_DIR/client.stdin"
 
 exec 3<>"$TMP_DIR/client.stdin"
 
-"$TMP_DIR/client" \
+"$CLIENT_BINARY" \
     < "$TMP_DIR/client.stdin" \
     > "$TMP_DIR/client.log" 2>&1 &
 
@@ -164,23 +173,34 @@ fi
 wait "$CLIENT_PID" || fail "TLS client failed"
 CLIENT_PID=""
 
+# Status 0 means that every connection ended with close_notify on both sides.
+
+wait "$SERVER_PID" || fail "TLS server failed"
+SERVER_PID=""
+
 TARGET_PID=$(sed -nE \
     's/^PID: ([0-9]+)$/\1/p' \
     "$TMP_DIR/client.log" | head -n 1)
 
-# Normalize the client log to "TID OPERATION REQUESTED RESULT".
+# Normalize the client log to
+# "TID OPERATION REQUESTED RESULT CAPTURED_SIZE DATA".
+# The payload columns are the fixed messages from tests/tls. They fit in one
+# event, so a successful call must capture exactly RESULT bytes.
 # The single-threaded client does not print a TID: it equals its PID.
 # A stable sort by TID keeps the event order within each thread and
 # ignores the order in which different threads were scheduled.
 
 if [[ "$MODE" == "single" ]]; then
     sed -nE \
-        "s/^SSL_(read|write): requested=([0-9-]+) result=([0-9-]+)$/$TARGET_PID \1 \2 \3/p" \
-        "$TMP_DIR/client.log" \
-        | tr '[:lower:]' '[:upper:]'
+        -e "s/^SSL_write: requested=([0-9]+) result=([1-9][0-9]*)$/$TARGET_PID WRITE \1 \2 \2 Hello from TLS client/p" \
+        -e "s/^SSL_read: requested=([0-9]+) result=([1-9][0-9]*)$/$TARGET_PID READ \1 \2 \2 Hello from TLS server/p" \
+        -e "s/^SSL_read: requested=([0-9]+) result=(0|-[0-9]+)$/$TARGET_PID READ \1 \2 0 /p" \
+        "$TMP_DIR/client.log"
 else
     sed -nE \
-        's/^Worker=[0-9]+ TID=([0-9]+) OP=(READ|WRITE) Requested=([0-9-]+) Result=([0-9-]+)$/\1 \2 \3 \4/p' \
+        -e 's/^Worker=([0-9]+) TID=([0-9]+) OP=WRITE Requested=([0-9]+) Result=([1-9][0-9]*)$/\2 WRITE \3 \4 \4 Hello from TLS worker \1/p' \
+        -e 's/^Worker=[0-9]+ TID=([0-9]+) OP=READ Requested=([0-9]+) Result=([1-9][0-9]*)$/\1 READ \2 \3 \3 Hello from TLS server/p' \
+        -e 's/^Worker=[0-9]+ TID=([0-9]+) OP=READ Requested=([0-9]+) Result=(0|-[0-9]+)$/\1 READ \2 \3 0 /p' \
         "$TMP_DIR/client.log"
 fi | sort -s -n -k1,1 > "$TMP_DIR/expected.txt"
 
@@ -210,7 +230,7 @@ exec 3>&-
 echo "[7/7] Comparing results"
 
 sed -nE \
-    's/.* NS_TID=([0-9]+) OP=(READ|WRITE) Requested=([0-9-]+) Result=([0-9-]+).*/\1 \2 \3 \4/p' \
+    's/.* NS_TID=([0-9]+) OP=(READ|WRITE) Requested=([0-9-]+) Result=([0-9-]+) Duration=[1-9][0-9]*ns CapturedSize=([0-9]+), Data=(.*)$/\1 \2 \3 \4 \5 \6/p' \
     "$TMP_DIR/inspector.log" \
     | sort -s -n -k1,1 \
     > "$TMP_DIR/actual.txt"

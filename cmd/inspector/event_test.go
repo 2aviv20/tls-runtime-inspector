@@ -7,20 +7,50 @@ import (
 )
 
 func TestEventSize(t *testing.T) {
+	const expectedSize = 112
+
 	var event Event
 
-	if size := binary.Size(event); size != 40 {
+	if size := binary.Size(event); size != expectedSize {
 		t.Fatalf(
-			"invalid binary event size: got %d, want 40",
+			"invalid binary event size: got %d, want %d",
 			size,
+			expectedSize,
 		)
 	}
 
-	if size := unsafe.Sizeof(event); size != 40 {
+	if size := unsafe.Sizeof(event); size != expectedSize {
 		t.Fatalf(
-			"invalid memory event size: got %d, want 40",
+			"invalid memory event size: got %d, want %d",
 			size,
+			expectedSize,
 		)
+	}
+}
+
+func TestDecodeEventCapturedSize(t *testing.T) {
+	const message = "Hello from TLS client\n"
+
+	event := Event{CapturedSize: uint32(len(message))}
+	copy(event.Data[:], message)
+
+	sample, err := binary.Append(nil, binary.LittleEndian, event)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	decoded, err := decodeEvent(sample)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decoded != event {
+		t.Errorf("got %+v, want %+v", decoded, event)
+	}
+
+	// A size larger than Data must be rejected, not used as a slice bound.
+	binary.LittleEndian.PutUint32(sample[40:], maxDataSize+1)
+	if _, err := decodeEvent(sample); err == nil {
+		t.Error("oversized CapturedSize was accepted")
 	}
 }
 
@@ -52,6 +82,9 @@ func TestEventOffsets(t *testing.T) {
 		{"Result", unsafe.Offsetof(event.Result), 24},
 		{"Padding", unsafe.Offsetof(event.Padding), 28},
 		{"DurationNS", unsafe.Offsetof(event.DurationNS), 32},
+		{"CapturedSize", unsafe.Offsetof(event.CapturedSize), 40},
+		{"Data", unsafe.Offsetof(event.Data), 44},
+		{"TailPadding", unsafe.Offsetof(event.TailPadding), 108},
 	}
 
 	for _, field := range fields {
